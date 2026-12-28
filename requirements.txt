@@ -16,3 +16,4 @@ tqdm
 natsort
 huggingface_hub
 dynamic-network-architectures==0.4.4
+timm>=1.0.20
