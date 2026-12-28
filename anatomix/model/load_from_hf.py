@@ -33,6 +33,18 @@ ANATOMIX_VARIANTS = {
         ),
         "output_channels": 32,
     },
+    "anatomix-dev-2d": {
+        "unet_kwargs": dict(
+            dimension=2, input_nc=1, output_nc=32, num_downs=5, ngf=32,
+            norm="instance_affine", pooling="Avg", interp="bilinear",
+            norm_eps=1e-2,
+        ),
+        "output_channels": 32,
+    },
+    "anatomix-dev-2d-dinov3": {
+        "dinov3_kwargs": dict(output_nc=32),
+        "output_channels": 32,
+    },
 }
 
 
@@ -74,6 +86,9 @@ def load_from_hf(
     if "vit_kwargs" in config:
         from anatomix.model.vit3d import PrimusV2
         model = PrimusV2(**config["vit_kwargs"])
+    elif "dinov3_kwargs" in config:
+        from anatomix.model.dinov3_2d import DinoV3DPT
+        model = DinoV3DPT(**config["dinov3_kwargs"])
     else:
         model = Unet(**config["unet_kwargs"])
     return _load_handling_compile(model, state_dict)
