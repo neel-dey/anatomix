@@ -127,48 +127,28 @@ class SupPatchNCELoss(nn.Module):
         device = features.device
         ntps, num_patches, nc = features.size()
 
-        # finds matching segs
-        mask = torch.eq(labels_seg, labels_seg.T).float().to(device)
-
-        contrast_count = features.shape[0]  # always two views in our work
-        contrast_feature = features.view(ntps * num_patches, nc)
+        # Same-class indicator over all views, including the self entries.
+        labels = labels_seg.repeat(1, ntps).to(device)
+        same_class = torch.eq(labels, labels.T)
+        # Number of samples in each anchor's class. This is always >= 2 because
+        # every sampled position is present in both views.
+        class_counts = same_class.sum(1, dtype=torch.float32)
 
         # this corresponds to self.contrast_mode == 'all' in
         # https://github.com/HobbitLong/SupContrast/blob/master/losses.py#L62
-        anchor_feature = contrast_feature
-        anchor_count = contrast_count
-
-        # compute logits
-        anchor_dot_contrast = torch.div(
-            self._compute_similarity(anchor_feature, contrast_feature),
-            self.temperature,
+        contrast_feature = features.view(ntps * num_patches, nc)
+        similarity = self._compute_similarity(
+            contrast_feature, contrast_feature
         )
+        # Under autocast the similarities are in half precision; the logits
+        # need at least float32.
+        dtype = torch.promote_types(similarity.dtype, torch.float32)
+        logits = similarity.to(dtype) / self.temperature
 
-        # for numerical stability
-        logits_max, _ = torch.max(anchor_dot_contrast, dim=1, keepdim=True)
-        logits = anchor_dot_contrast - logits_max.detach()
-
-        # tile mask
-        mask = mask.repeat(anchor_count, contrast_count)
-
-        # Per-anchor class frequency: the same-class mask still includes the
-        # self entry here, so its row-sum counts the patches sharing each
-        # anchor's class (always >= 1). Captured before self is masked out.
-        class_counts = mask.sum(1)
-
-        # mask-out self-contrast cases
-        logits_mask = torch.scatter(
-            torch.ones_like(mask),
-            1,
-            torch.arange(num_patches * anchor_count).view(-1, 1).to(device),
-            0,
-        )
-        # Same-class indicator (incl. the diagonal) BEFORE self is zeroed out;
-        # needed to size each class for the balanced denominator below.
-        same_class = mask
-        mask = mask * logits_mask
-
-        # compute log_prob (denominator includes positives, see link below)
+        exponent = 0.5 if self.weighting_mode == "sqrt" else 1.0
+        # The denominator includes the positives and excludes self, see
+        # https://github.com/HobbitLong/SupContrast/issues/64#issuecomment-1182845137
+        denominator_logits = logits
         if self.balance_denominator:
             # Balanced (BCL-style) denominator: weight each contrast item by the
             # inverse size of *its own* class (self excluded) so every class
@@ -178,35 +158,27 @@ class SupPatchNCELoss(nn.Module):
             # the outer per-anchor average (the attraction term). Ref: Balanced
             # Contrastive Learning, Zhu et al., CVPR 2022.
             #
-            # n_per_class[i, a] = # items of class(a) valid for anchor i:
-            #   class_counts[a] - 1 if a shares i's class else class_counts[a]
-            # (always >= 1, since every class spans both views).
-            n_per_class = class_counts.unsqueeze(0) - same_class
-            # 'sqrt' softens the imbalance correction (inverse sqrt-count
-            # instead of inverse count) so majority classes are not as heavily
-            # down-weighted; 'raw' (default) leaves the counts untouched.
-            if self.weighting_mode == "sqrt":
-                n_per_class = n_per_class.sqrt()
-            # log-weights; log(0) = -inf at self -> dropped inside logsumexp.
-            # logsumexp(logits + log_w) is the stable form of
-            # log(sum_a w_a exp(logits_a)).
-            log_w = torch.log(logits_mask / n_per_class)
-            log_prob = logits - torch.logsumexp(
-                logits + log_w, dim=1, keepdim=True
+            # The class of item a has class_counts[a] items that are valid for
+            # an anchor of another class, and class_counts[a] - 1 for an anchor
+            # of the same class. 'sqrt' uses the square root of these counts,
+            # so that majority classes are not as heavily down-weighted.
+            denominator_logits = logits - exponent * torch.where(
+                same_class, (class_counts - 1).log(), class_counts.log()
             )
-        else:
-            # TODO: replace the 2nd term with torch.logsumexp
-            # (no need for exp_logits then but replace with logits*logits_mask)
-            # Random note: 2nd term is the denominator. whether to remove the positives
-            # from the denominator is an open issue IMO
-            # https://github.com/HobbitLong/SupContrast/issues/64#issuecomment-1182845137
-            exp_logits = torch.exp(logits) * logits_mask
-            log_prob = logits - torch.log(exp_logits.sum(1, keepdim=True))
+        is_self = torch.eye(
+            ntps * num_patches, dtype=torch.bool, device=device
+        )
+        log_denominator = torch.logsumexp(
+            denominator_logits.masked_fill(is_self, float("-inf")), dim=1
+        )
 
         # compute mean of log-likelihood over positives
         # TODO: fix an edge case
         # https://github.com/HobbitLong/SupContrast/blob/master/losses.py#L92
-        mean_log_prob_pos = (mask * log_prob).sum(1) / mask.sum(1)
+        positive_logits = (logits * (same_class & ~is_self)).sum(1)
+        mean_log_prob_pos = (
+            positive_logits / (class_counts - 1) - log_denominator
+        )
 
         # loss
         loss = -mean_log_prob_pos
@@ -217,8 +189,7 @@ class SupPatchNCELoss(nn.Module):
             # weighted mean keeps the loss on the same scale as the plain mean.
             # 'sqrt' (vs the default 'raw') uses inverse sqrt-count weights, a
             # softer correction that avoids under-emphasizing majority classes.
-            counts = class_counts.sqrt() if self.weighting_mode == "sqrt" else class_counts
-            w = 1.0 / counts
+            w = class_counts**-exponent
             loss = (w * loss).sum() / w.sum()
         else:
             loss = loss.view(ntps, num_patches).mean()
