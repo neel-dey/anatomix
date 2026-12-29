@@ -18,6 +18,7 @@ Context:
 """
 
 from copy import deepcopy
+import collections
 import os
 import sys
 import time
@@ -28,7 +29,7 @@ import numpy as np
 sys.path.append("../")
 
 from options.train_options import TrainOptions
-from data import create_dataset
+from data import create_dataset, derive_seed
 from models import create_model
 from util.visualization import Visualizer
 from util.util import save_tensor
@@ -85,6 +86,8 @@ model = create_model(opt)
 # -------------------------------
 
 total_iters = 0  # Total number of training iterations
+samples_per_epoch = (train_dataset_size // bs) * bs  # the training loader drops the last partial batch
+resume_start = 0  # samples of the first epoch already trained on (nonzero when resuming mid-epoch)
 optimize_time = 0.1
 
 # Loss tracking setup
@@ -105,24 +108,19 @@ cur_train_loss = 99
 
 if opt.continue_train:
     train_state_path = os.path.join(model.save_dir, "latest_train_state.pth")
-    if os.path.exists(train_state_path):
-        # CPU-only peek: don't materialize optimizer tensors on GPU yet.
-        peek = torch.load(train_state_path, map_location="cpu")
-        total_iters = int(peek["total_iters"])
-        opt.epoch = str(total_iters)
-        opt.epoch_count = total_iters // train_dataset_size
-        print(
-            f"Resuming from iter {total_iters} (epoch {opt.epoch_count}); "
-            f"will load {opt.epoch}_net_*.pth and latest_train_state.pth"
-        )
-    else:
-        print(
-            f"continue_train requested but no {train_state_path} found; "
-            "starting from scratch"
-        )
-        opt.continue_train = False
-        opt.epoch = "0"
-        opt.epoch_count = 0
+    assert os.path.exists(train_state_path), (
+        f"--continue_train True but {train_state_path} does not exist; "
+        "start a new run with --continue_train False"
+    )
+    # CPU-only peek: don't materialize optimizer tensors on GPU yet.
+    peek = torch.load(train_state_path, map_location="cpu")
+    total_iters = int(peek["total_iters"])
+    opt.epoch = str(total_iters)
+    opt.epoch_count, resume_start = divmod(total_iters, samples_per_epoch)
+    print(
+        f"Resuming from iter {total_iters} (epoch {opt.epoch_count}, sample {resume_start}); "
+        f"will load {opt.epoch}_net_*.pth and latest_train_state.pth"
+    )
 
 # Defensive best-val read (older runs may have written this file even
 # without a paired train_state; load_training_state will overwrite if
@@ -167,10 +165,11 @@ for epoch in range(
 
     epoch_start_time = time.time()  # timer for entire epoch
     iter_data_time = time.time()  # timer for data loading per iteration
-    epoch_iter = 0  # the number of training iterations in current epoch, reset to 0 every epoch
+    epoch_iter = resume_start  # the number of training iterations in current epoch
 
-    # Set epoch for dataset (for shuffling, etc.)
-    train_dataset.set_epoch(epoch)
+    # Shuffle for this epoch; a resumed run continues the epoch it stopped in rather than replaying it.
+    train_dataset.set_epoch(epoch, start=resume_start)
+    resume_start = 0
 
     # -------------------------------
     # Iterate over training batches
@@ -198,25 +197,22 @@ for epoch in range(
             model.setup(opt)  # Load and print networks, create schedulers
             model.train()
 
-            # Restore optimizer/scheduler/scaler state (only meaningful on
-            # resume; returns None for cold starts or warm-start runs).
+            # On resume, restore optimizer/scheduler/scaler state.
             # Note: total_iters was already set from the peek above; don't
             # restore it from extras here — total_iters has been incremented
             # once for this first iter, so re-overwriting would replay an iter.
             if opt.continue_train:
+                # The model's own random draws (voxel sampling, skip drop) restart from the iteration, not
+                # from --seed, so a resumed run does not repeat those of the run's first iterations.
+                torch.manual_seed(derive_seed(opt.seed, total_iters))
                 extras = model.load_training_state()
-                if extras is not None:
-                    best_evaluation_loss = float(
-                        extras.get("best_evaluation_loss", best_evaluation_loss)
-                    )
-                    last_eval_loss = float(
-                        extras.get("last_eval_loss", last_eval_loss)
-                    )
-                    print(
-                        f"Restored training state at iter "
-                        f"{extras.get('total_iters')}; best_val="
-                        f"{best_evaluation_loss:.6f}"
-                    )
+                best_evaluation_loss = float(extras["best_evaluation_loss"])
+                last_eval_loss = float(extras["last_eval_loss"])
+                print(
+                    f"Restored training state at iter "
+                    f"{extras['total_iters']}; best_val="
+                    f"{best_evaluation_loss:.6f}"
+                )
 
             # Compile:
             print('Compiling models...')
@@ -285,6 +281,14 @@ for epoch in range(
                 model.visualizer.writer.add_scalar(
                     "metrics/grad_norm_F", model.grad_norm_F, total_iters
                 )
+            if opt.agc_clip > 0:
+                model.visualizer.writer.add_scalar(
+                    "metrics/agc_clipped_frac_G", model.agc_frac_G, total_iters
+                )
+                if hasattr(model, "netF"):
+                    model.visualizer.writer.add_scalar(
+                        "metrics/agc_clipped_frac_F", model.agc_frac_F, total_iters
+                    )
 
         if (
             total_iters % opt.save_latest_freq == 0
@@ -325,6 +329,7 @@ for epoch in range(
             model.eval()
 
             cur_eval_loss = 0
+            layer_eval_loss = collections.Counter()   # per NCE layer, unweighted (model.nce_dict)
             cnt_data = 0
 
             with torch.no_grad():
@@ -339,6 +344,7 @@ for epoch in range(
                     )  # unpack data from dataset and apply preprocessing
                     model.forward()  # calculate loss functions, get gradients, update network weights
                     cur_eval_loss += model.compute_G_loss(-1).item()
+                    layer_eval_loss.update(model.nce_dict)
                     cnt_data += 1
 
                 del data
@@ -358,7 +364,8 @@ for epoch in range(
                 # Plot validation loss
                 delta = abs(last_eval_loss - cur_eval_loss)
                 model.visualizer.plot_current_losses(
-                    total_iters, {"current_val": cur_eval_loss}
+                    total_iters, {"current_val": cur_eval_loss,
+                                  **{f"current_val/{k}": v / cnt_data for k, v in layer_eval_loss.items()}}
                 )
 
                 # Save best model if validation loss improves

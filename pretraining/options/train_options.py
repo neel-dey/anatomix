@@ -1,4 +1,5 @@
 from .base_options import BaseOptions
+from .optim_options import add_optim_arguments
 from util import util
 
 
@@ -178,7 +179,7 @@ class TrainOptions(BaseOptions):
             "--lr_policy",
             type=str,
             default="linear",
-            help="learning rate policy. [linear | step | plateau | cosine]",
+            help="learning rate policy. [const_linear | linear | step | plateau | cosine | warmup_cosine]; warmup_cosine is stepped every optimizer step (see --lr_warmup_iters).",
         )
         parser.add_argument(
             "--lr_decay_iters",
@@ -192,5 +193,6 @@ class TrainOptions(BaseOptions):
             default=999,
             help="number of samples for validation during training",
         )
+        parser = add_optim_arguments(parser)
         self.isTrain = True
         return parser

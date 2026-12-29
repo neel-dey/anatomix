@@ -86,8 +86,23 @@ def build_out_norm(mode, num_classes, eps):
     raise ValueError(f"unsupported output normalization: {mode!r}")
 
 
+def add_qk_norm(blocks):
+    """Add per-head LayerNorm to the queries and keys of every EVA block in ``blocks``."""
+    for block in blocks:
+        attention = block.attn
+        head_dim = getattr(attention, "head_dim", None) or (
+            attention.q_proj.out_features // attention.num_heads
+        )
+        attention.q_norm = nn.LayerNorm(head_dim)
+        attention.k_norm = nn.LayerNorm(head_dim)
+
+
 class _PrimusExtensions:
     """Add normalization options to upstream models."""
+
+    def _decoded_channels(self):
+        """Channels of the decoded feature volume (the upstream patch decoder's output)."""
+        return self.up_projection.decode[-1].out_channels
 
     def _configure_extensions(
         self, qk_norm, out_norm, out_norm_eps, register_init_std
@@ -106,13 +121,7 @@ class _PrimusExtensions:
             Standard deviation for initialized register tokens.
         """
         if qk_norm:
-            for block in self.eva.blocks:
-                attention = block.attn
-                head_dim = getattr(attention, "head_dim", None) or (
-                    attention.q_proj.out_features // attention.num_heads
-                )
-                attention.q_norm = nn.LayerNorm(head_dim)
-                attention.k_norm = nn.LayerNorm(head_dim)
+            add_qk_norm(self.eva.blocks)
 
         if self.register_tokens is not None:
             # Upstream initializes registers with std=1e-6.
@@ -120,7 +129,7 @@ class _PrimusExtensions:
                 self.register_tokens.mul_(register_init_std / 1e-6)
 
         self.out_norm = build_out_norm(
-            out_norm, self.up_projection.decode[-1].out_channels, out_norm_eps
+            out_norm, self._decoded_channels(), out_norm_eps
         )
 
     def forward(
@@ -133,8 +142,10 @@ class _PrimusExtensions:
         x : torch.Tensor of shape (B, C, D, H, W)
             Input volume.
         layers : sequence or bool, optional
-            A nonempty sequence requests the final volume as the sole NCE
-            feature. A boolean is treated as the upstream positional
+            NCE feature layers, returned in the requested order: 0 is the
+            decoded volume (after the output normalization), 1 the
+            transformer's output tokens, i.e. the decoder's input grid
+            (SkipViT only). A boolean is treated as the upstream positional
             ``ret_mask`` argument.
         encode_only : bool, optional
             With ``layers``, return only the feature list instead of both the
@@ -154,13 +165,19 @@ class _PrimusExtensions:
         if isinstance(layers, bool):
             ret_mask = layers
             layers = None
-        result = super().forward(x, ret_mask=ret_mask)
+        layers = list(layers or [])
+        assert set(layers) <= {0, 1}, f"ViT NCE layers are 0 (decoded volume) and 1 (tokens), got {layers}"
+        if 1 in layers:
+            assert not ret_mask, "token features are not supported with patch dropout"
+            result, tokens = super().forward(x, ret_tokens=True)
+        else:
+            result = super().forward(x, ret_mask=ret_mask)
         if ret_mask:
             output, mask = result
             return self.out_norm(output), mask
         output = self.out_norm(result)
         if layers:
-            features = [output]
+            features = [output if layer == 0 else tokens for layer in layers]
             return features if encode_only else (output, features)
         return output
 

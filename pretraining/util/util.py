@@ -13,6 +13,22 @@ def str2bool(v):
         raise argparse.ArgumentTypeError("Boolean value expected.")
 
 
+def int_tuple(v):
+    """Parse a comma-separated list of ints, e.g. "32,64,128,256"."""
+    if isinstance(v, tuple):
+        return v
+    return tuple(int(x) for x in v.split(","))
+
+
+def to_cli(args, names):
+    """Re-serialize parsed options ``names`` of ``args`` as command-line tokens."""
+    out = []
+    for name in names:
+        v = getattr(args, name)
+        out += ["--" + name, ",".join(map(str, v)) if isinstance(v, tuple) else str(v)]
+    return out
+
+
 def mkdirs(paths):
     """create empty directories if they don't exist
 

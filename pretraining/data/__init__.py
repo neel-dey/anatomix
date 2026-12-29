@@ -72,6 +72,32 @@ def seed_worker(worker_id):
     random.seed(worker_seed)
 
 
+def derive_seed(*keys):
+    """A 32-bit seed determined by the integers ``keys`` (e.g. run seed, epoch, iteration)."""
+    return int(np.random.SeedSequence(list(keys)).generate_state(1)[0])
+
+
+class EpochPermutation(torch.utils.data.Sampler):
+    """Shuffled dataset indices whose order in each epoch is drawn from (seed, epoch) alone, independent of the
+    global RNG, so a resumed run rebuilds the permutation of the epoch it stopped in and continues it from
+    ``start`` instead of replaying the epoch from its first sample."""
+
+    def __init__(self, n, seed):
+        self.n, self.seed = n, seed
+        self.epoch, self.start = 0, 0
+
+    def set_epoch(self, epoch, start):
+        assert 0 <= start < self.n, (start, self.n)
+        self.epoch, self.start = epoch, start
+
+    def __iter__(self):
+        g = torch.Generator().manual_seed(derive_seed(self.seed, self.epoch))
+        return iter(torch.randperm(self.n, generator=g)[self.start:].tolist())
+
+    def __len__(self):
+        return self.n - self.start
+
+
 class CustomDatasetDataLoader:
     """Wrapper class of Dataset class that performs multi-threaded data loading"""
 
@@ -86,18 +112,26 @@ class CustomDatasetDataLoader:
         self.dataset = dataset_class(opt)
         print("dataset [%s] was created" % type(self.dataset).__name__)
 
+        # Training shuffles with EpochPermutation, and the workers' seeds come from self.generator, which
+        # set_epoch seeds from (seed, epoch, start): neither depends on the global RNG.
+        self.sampler = EpochPermutation(len(self.dataset), opt.seed) if opt.isTrain else None
+        self.generator = torch.Generator() if opt.isTrain else None
         self.dataloader = torch.utils.data.DataLoader(
             self.dataset,
             batch_size=opt.batch_size,
-            shuffle=True if opt.isTrain else False,
+            sampler=self.sampler,
+            generator=self.generator,
             num_workers=int(opt.num_threads),
             worker_init_fn=seed_worker,
             drop_last=True if opt.isTrain else False,
             pin_memory=True,
         )
 
-    def set_epoch(self, epoch):
+    def set_epoch(self, epoch, start=0):
+        """Shuffle for ``epoch`` and begin it at sample ``start`` (nonzero for the epoch a resumed run stopped in)."""
         self.dataset.current_epoch = epoch
+        self.sampler.set_epoch(epoch, start)
+        self.generator.manual_seed(derive_seed(self.opt.seed, epoch, start))
 
     def load_data(self):
         return self

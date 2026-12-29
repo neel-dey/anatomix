@@ -400,14 +400,12 @@ class SupCLModel(BaseModel):
                 self.nce_weights = []
         assert len(self.nce_weights) == len(self.nce_layers)
 
-        # Primus exposes one feature scale for NCE.
-        if opt.netG == "primus":
-            self.nce_layers = [-1]
-            self.nce_weights = [1.0]
-            self.last_layer_to_freeze = -1
-            print(
-                "3D ViT: single-scale NCE on the final feature map (logged as layer -1)"
-            )
+        # 3D ViT NCE layers: 0 = the decoded volume, 1 = the transformer's output tokens (SkipViT only); see
+        # anatomix.model.vit3d.architectures._PrimusExtensions.forward
+        if opt.netG in ("primus", "skipvit"):
+            allowed = {0, 1} if opt.netG == "skipvit" else {0}
+            assert self.nce_layers and set(self.nce_layers) <= allowed, (
+                f"--nce_layers for --netG {opt.netG} must be a subset of {sorted(allowed)}, got {self.nce_layers}")
 
         self.use_mask = opt.load_mask
 
@@ -445,6 +443,11 @@ class SupCLModel(BaseModel):
             num_downs=opt.num_downs,
             norm_eps=opt.norm_eps_G,
         )
+
+        # Frozen encoder (decoder-only training): before the optimizers, which skip frozen parameters
+        if opt.skipvit_frozen_encoder:
+            assert opt.netG == "skipvit", "--skipvit_frozen_encoder needs --netG skipvit"
+            networks.freeze_skipvit_pretrained(self.netG, opt.skipvit_frozen_encoder)
 
         # Save base network configuration to file if not already present
         if not os.path.exists(os.path.join(self.save_dir, "netG.txt")):
@@ -503,7 +506,7 @@ class SupCLModel(BaseModel):
                     value.requires_grad = grad
                     print(key, value.requires_grad)
             else:
-                paramsG = self.netG.parameters()
+                paramsG = networks.param_groups(self.netG, opt, opt.weight_decay)
 
             # Define optimizer for base network
             # Paper used Adam only, not AdamW
@@ -524,9 +527,15 @@ class SupCLModel(BaseModel):
                 enabled=(self.opt.gpu_ids is not None)
             )
 
-            # Most recent pre-clip grad norms, logged to tensorboard.
+            # Most recent pre-clip grad norms (and, with AGC, the fraction of clipped units),
+            # logged to tensorboard.
             self.grad_norm_G = 0.0
             self.grad_norm_F = 0.0
+            self.agc_frac_G = 0.0
+            self.agc_frac_F = 0.0
+            assert not (opt.clip_grad and opt.agc_clip > 0), (
+                "--agc_clip replaces --clip_grad; enable only one"
+            )
 
         else:
             # For inference, set feature names
@@ -562,8 +571,8 @@ class SupCLModel(BaseModel):
                 self.label_subjid = self.label_subjid[:bs_per_gpu]
                 """
 
-                if self.opt.netG == "primus":
-                    # Large Primus configs need the same autocast used for training.
+                if self.opt.netG in ("primus", "skipvit"):
+                    # The ViTs' fused attention needs the same autocast used for training.
                     amp_dtype = (
                         torch.bfloat16
                         if torch.cuda.is_bf16_supported()
@@ -576,17 +585,20 @@ class SupCLModel(BaseModel):
                     self.forward(verbose=False)
                     loss_G = self.compute_G_loss(0)
                 loss_G.backward()
+                if self.opt.skipvit_init_F:
+                    self.netF.load_state_dict(networks.load_checkpoint(self.opt.skipvit_init_F))
+                    print(f"Loaded netF from {self.opt.skipvit_init_F}")
                 if (
                     self.opt.lambda_NCE > 0.0
                     and self.opt.use_mlp
                 ):
                     # Define optimizer for patch MLP network
                     self.optimizer_F = torch.optim.AdamW(
-                        self.netF.parameters(),
+                        networks.param_groups(self.netF, self.opt, self.opt.weight_decay_F),
                         lr=self.opt.lr,
                         betas=(self.opt.beta1, self.opt.beta2),
                         eps=self.opt.eps,
-                        weight_decay=self.opt.weight_decay,
+                        weight_decay=self.opt.weight_decay_F,
                     )
                     self.optimizers.append(self.optimizer_F)
                 # Save patch MLP network configuration to file if not already present
@@ -639,6 +651,10 @@ class SupCLModel(BaseModel):
                 max_norm=self.opt.max_norm_G if self.opt.clip_grad else float("inf"),
                 norm_type=2,
             ).item()
+            if self.opt.agc_clip > 0:
+                self.agc_frac_G = networks.adaptive_clip_grad_(
+                    self.netG.parameters(), self.opt.agc_clip
+                )
             # step with scaler
             self.scaler.step(self.optimizer_G)
 
@@ -651,10 +667,25 @@ class SupCLModel(BaseModel):
                     max_norm=self.opt.max_norm_F if self.opt.clip_grad else float("inf"),
                     norm_type=2,
                 ).item()
+                if self.opt.agc_clip > 0:
+                    self.agc_frac_F = networks.adaptive_clip_grad_(
+                        self.netF.parameters(), self.opt.agc_clip
+                    )
                 self.scaler.step(self.optimizer_F)
             
             # update scaler
             self.scaler.update()
+
+            if self.opt.lr_policy in networks.PER_STEP_POLICIES:
+                for scheduler in self.schedulers:
+                    scheduler.step()
+            if self.opt.wd_lr_scaled:
+                # weight decay follows the schedule: base * lr_t / lr_peak (per group)
+                for optimizer in self.optimizers:
+                    for group in optimizer.param_groups:
+                        group["weight_decay"] = (
+                            group["base_weight_decay"] * group["lr"] / group["initial_lr"]
+                        )
 
             self.optimizer_G.zero_grad()
             if self.opt.lambda_NCE > 0 and self.opt.use_mlp:

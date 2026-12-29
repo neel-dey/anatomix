@@ -5,7 +5,9 @@ import sys
 import shlex
 
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
-from options.primus_options import add_primus_arguments
+from options.primus_options import SKIPVIT_OPTIONS, add_primus_arguments, add_skipvit_arguments
+from options.optim_options import OPTIM_OPTIONS, add_optim_arguments
+from util import util
 
 
 def main(args):
@@ -77,7 +79,7 @@ def main(args):
         "--primus_qk_norm", str(args.primus_qk_norm),
         "--primus_out_norm", str(args.primus_out_norm),
         "--primus_register_init_std", str(args.primus_register_init_std),
-    ]
+    ] + util.to_cli(args, SKIPVIT_OPTIONS + OPTIM_OPTIONS)
     print("Running command:\n" + " ".join(shlex.quote(x) for x in cmd))
     subprocess.run(cmd, check=True)
 
@@ -318,7 +320,7 @@ if __name__ == "__main__":
         "--netG",
         type=str,
         default="unet",
-        choices=["unet", "primus"],
+        choices=["unet", "primus", "skipvit"],
         help="base network architecture",
     )
     parser.add_argument(
@@ -442,5 +444,7 @@ if __name__ == "__main__":
         "those flags is set.",
     )
     parser = add_primus_arguments(parser)
+    parser = add_skipvit_arguments(parser)
+    parser = add_optim_arguments(parser)
     args = parser.parse_args()
     main(args)

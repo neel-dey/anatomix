@@ -1,5 +1,7 @@
 # Reference:
 # CUT (https://github.com/taesungp/contrastive-unpaired-translation)
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -143,6 +145,13 @@ def define_G(
             net = PrimusV2(in_eps=opt.primus_v2_in_eps, **kwargs)
         else:
             net = Primus(**kwargs)
+        return init_net(
+            net, init_type, init_gain, gpu_ids, initialize_weights=False
+        )
+    elif netG == "skipvit":
+        from anatomix.model.vit3d import build_skipvit
+
+        net = build_skipvit(opt, input_nc, output_nc)
         return init_net(
             net, init_type, init_gain, gpu_ids, initialize_weights=False
         )
@@ -523,6 +532,94 @@ class PatchSampleF(nn.Module):
 # LR Scheduling
 # -------------------------------
 
+# learning-rate policies stepped after every optimizer step instead of at the end of every epoch
+PER_STEP_POLICIES = ("warmup_cosine",)
+
+
+# netG entries of SkipViT that train when the rest is loaded from --skipvit_frozen_encoder, per decoder
+SKIPVIT_TRAINABLE = {"smooth": ("up_projection.", "out_norm."), "smooth_small": ("up_projection.", "out_norm."),
+                     "patch_residual": ("residual.",)}
+
+
+def load_checkpoint(path):
+    """State dict saved at ``path`` with the DataParallel / torch.compile key prefixes removed."""
+    return {k.replace("_orig_mod.", "").replace("module.", ""): v
+            for k, v in torch.load(path, map_location="cpu", weights_only=True).items()}
+
+
+def freeze_skipvit_pretrained(net, ckpt_path):
+    """Load every entry of SkipViT ``net`` except its decoder's trainable part (SKIPVIT_TRAINABLE) from ``ckpt_path``
+    and freeze it. Every loaded entry must be in the checkpoint with the same shape; the checkpoint's other entries
+    (e.g. a patch decoder that a smooth decoder replaces) are ignored."""
+    trainable = SKIPVIT_TRAINABLE[net.decoder]
+    sd, own = load_checkpoint(ckpt_path), net.state_dict()
+    frozen = [k for k in own if not k.startswith(trainable)]
+    missing = [k for k in frozen if k not in sd]
+    assert not missing, f"{ckpt_path} lacks entries {missing[:5]} ({len(missing)} in all)"
+    shapes = [(k, tuple(sd[k].shape), tuple(own[k].shape)) for k in frozen if sd[k].shape != own[k].shape]
+    assert not shapes, f"{ckpt_path}: shape mismatches (name, checkpoint, model) {shapes[:5]}"
+    res = net.load_state_dict({k: sd[k] for k in frozen}, strict=False)
+    assert not res.unexpected_keys and all(k.startswith(trainable) for k in res.missing_keys), res
+    for name, p in net.named_parameters():
+        if not name.startswith(trainable):
+            p.requires_grad_(False)
+    print(f"Froze {len(frozen)} SkipViT entries loaded from {ckpt_path}; training {trainable}")
+
+
+def param_groups(net, opt, weight_decay):
+    """AdamW parameter groups of ``net`` with weight decay ``weight_decay``, under the optimizer options.
+
+    Each group stores its ``base_weight_decay`` (for --wd_lr_scaled) and ``lr`` (the peak learning
+    rate times --conv_lr_mult for the parameters of convolutions). With --wd_exclude_nonmatrix,
+    vectors and scalars, position embeddings and register tokens get no weight decay.
+    """
+    conv_params = {
+        id(p)
+        for m in net.modules()
+        if isinstance(m, (nn.Conv3d, nn.ConvTranspose3d))
+        for p in m.parameters(recurse=False)
+    }
+    groups = {}
+    for name, p in net.named_parameters():
+        if not p.requires_grad:
+            continue
+        no_decay = opt.wd_exclude_nonmatrix and (
+            p.ndim <= 1 or name.endswith(("pos_embed", "register_tokens"))
+        )
+        lr_mult = opt.conv_lr_mult if id(p) in conv_params else 1.0
+        groups.setdefault((no_decay, lr_mult), []).append(p)
+    return [
+        dict(
+            params=ps,
+            lr=opt.lr * lr_mult,
+            weight_decay=0.0 if no_decay else weight_decay,
+            base_weight_decay=0.0 if no_decay else weight_decay,
+        )
+        for (no_decay, lr_mult), ps in groups.items()
+    ]
+
+
+def adaptive_clip_grad_(parameters, clip, eps=1e-3):
+    """Unit-wise adaptive gradient clipping (Brock et al. 2021, as in timm): rescale each unit's
+    gradient so that ||g_unit|| <= clip * max(||w_unit||, eps), where a unit is one output slice
+    (dim 0) of a weight with ndim > 1 and the whole tensor otherwise. Returns the fraction of
+    units clipped, counted on the device so the call synchronizes with the host only once."""
+    clipped, total = None, 0
+    for p in parameters:
+        if p.grad is None:
+            continue
+        dims = tuple(range(1, p.ndim)) if p.ndim > 1 else None
+        w_norm = torch.linalg.vector_norm(p.detach(), dim=dims, keepdim=dims is not None)
+        g_norm = torch.linalg.vector_norm(p.grad.detach(), dim=dims, keepdim=dims is not None)
+        max_norm = w_norm.clamp(min=eps) * clip
+        over = g_norm > max_norm
+        p.grad.detach().mul_(torch.where(over, max_norm / g_norm.clamp(min=1e-6), torch.ones_like(g_norm)))
+        clipped = over.sum() if clipped is None else clipped + over.sum()
+        total += over.numel()
+    assert total > 0, "no parameter has a gradient"
+    return clipped.item() / total
+
+
 def get_scheduler(optimizer, opt):
     """
     Return a learning rate scheduler.
@@ -553,7 +650,23 @@ def get_scheduler(optimizer, opt):
     NotImplementedError
         If the learning rate policy is not implemented.
     """
-    if opt.lr_policy == "const_linear":
+    if opt.lr_policy == "warmup_cosine":
+        assert 0 <= opt.lr_warmup_iters < opt.lr_total_iters, (
+            "warmup_cosine needs 0 <= --lr_warmup_iters < --lr_total_iters"
+        )
+        assert 0.0 <= opt.lr_min_ratio <= 1.0, "--lr_min_ratio must be in [0, 1]"
+
+        def lambda_rule(step):
+            # stepped once per optimizer step (see PER_STEP_POLICIES); the schedule is
+            # defined in training iterations, so convert through the accumulation factor.
+            it = step * opt.grad_accum_iters
+            if it < opt.lr_warmup_iters:
+                return (it + 1) / opt.lr_warmup_iters
+            t = min(1.0, (it - opt.lr_warmup_iters) / (opt.lr_total_iters - opt.lr_warmup_iters))
+            return opt.lr_min_ratio + (1.0 - opt.lr_min_ratio) * 0.5 * (1.0 + math.cos(math.pi * t))
+
+        scheduler = lr_scheduler.LambdaLR(optimizer, lr_lambda=lambda_rule)
+    elif opt.lr_policy == "const_linear":
 
         def lambda_rule(epoch):
             # `epoch` is the scheduler's own step count. On resume, the

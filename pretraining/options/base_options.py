@@ -4,7 +4,7 @@ from util import util
 import models
 import data
 
-from .primus_options import add_primus_arguments
+from .primus_options import add_primus_arguments, add_skipvit_arguments
 
 
 class BaseOptions:
@@ -101,10 +101,11 @@ class BaseOptions:
             "--netG",
             type=str,
             default="unet",
-            choices=["noiseunet", "noskipunet", "unet", "primus"],
+            choices=["noiseunet", "noskipunet", "unet", "primus", "skipvit"],
             help="specify base network architecture",
         )
         parser = add_primus_arguments(parser)
+        parser = add_skipvit_arguments(parser)
         parser.add_argument(
             "--normG",
             type=str,

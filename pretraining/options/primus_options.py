@@ -1,6 +1,8 @@
 """Command-line options for Primus models."""
 import argparse
 
+from anatomix.model.vit3d.skipvit import DECODERS
+
 from util import util
 
 
@@ -124,3 +126,102 @@ def add_primus_arguments(parser):
         "--primus_num_register_tokens > 0.",
     )
     return parser
+
+
+# SkipViT options (``--netG skipvit``); the Primus options above set its ViT size, registers,
+# qk-norm, output norm and tokenizer InstanceNorm eps.
+SKIPVIT_OPTIONS = ("skipvit_tokenizer_channels", "skipvit_decoder", "skipvit_decoder_channels",
+                   "skipvit_skip_drop", "skipvit_local_blocks", "skipvit_local_window",
+                   "skipvit_local_heads", "skipvit_abs_pos_embed", "skipvit_frozen_encoder", "skipvit_init_F")
+
+
+def add_skipvit_arguments(parser):
+    """Add SkipViT options to an argument parser.
+
+    Parameters
+    ----------
+    parser : argparse.ArgumentParser
+        Parser to extend.
+
+    Returns
+    -------
+    argparse.ArgumentParser
+        The same parser with SkipViT arguments registered.
+    """
+    parser.add_argument(
+        "--skipvit_tokenizer_channels",
+        type=util.int_tuple,
+        default=(32, 32, 64, 128),
+        help="Tokenizer widths: stem (full res) and the stride-2 stages at 1/2, 1/4, 1/8. "
+        "The default reproduces the PrimusV2 tokenizer.",
+    )
+    parser.add_argument(
+        "--skipvit_decoder",
+        type=str,
+        default="patch",
+        choices=DECODERS,
+        help="patch: upstream transposed-conv decoder (no skips); smooth: trilinear upsampling + "
+        "3x3x3 convs fusing U-Net skips from the tokenizer; smooth_small: the smooth decoder with "
+        "1x1 channel reduction before upsampling and two (instead of three) 3x3x3 convs per stage; "
+        "patch_residual: the patch decoder plus the smooth decoder as a zero-initialized residual branch.",
+    )
+    parser.add_argument(
+        "--skipvit_decoder_channels",
+        type=util.int_tuple,
+        default=(216, 120, 32),
+        help="Smooth decoder widths at 1/4, 1/2 and full resolution (default = the upstream "
+        "decoder's widths for ViT-S with 32 output channels).",
+    )
+    parser.add_argument(
+        "--skipvit_skip_drop",
+        type=float,
+        default=0.5,
+        help="Probability of dropping ALL skips of a training sample (smooth decoder); dropped "
+        "skips are zeroed before their LayerNorm, kept skips are not rescaled.",
+    )
+    parser.add_argument(
+        "--skipvit_local_blocks",
+        type=int,
+        default=0,
+        help="Shifted-window self-attention blocks at the smooth decoder's 1/4 stage (0 disables).",
+    )
+    parser.add_argument(
+        "--skipvit_local_window",
+        type=int,
+        default=8,
+        help="Window size (tokens per axis) of the decoder's local attention.",
+    )
+    parser.add_argument(
+        "--skipvit_local_heads",
+        type=int,
+        default=6,
+        help="Attention heads of the decoder's local attention.",
+    )
+    parser.add_argument(
+        "--skipvit_abs_pos_embed",
+        type=util.str2bool,
+        nargs="?",
+        const=True,
+        default=True,
+        help="Add the learned absolute position embedding to the tokens; False leaves RoPE as the only "
+        "position signal.",
+    )
+    parser.add_argument(
+        "--skipvit_frozen_encoder",
+        type=str,
+        default="",
+        help="Checkpoint (a {step}_net_G.pth) loaded into and frozen for every netG entry except the decoder's "
+        "trainable part (pretraining_networks.SKIPVIT_TRAINABLE): the whole decoder (up_projection, out_norm) for the "
+        "smooth decoders, the residual branch for patch_residual (whose patch decoder is loaded and frozen too). It "
+        "must match those entries one for one, e.g. a PrimusV2 run with the same tokenizer widths. Empty: the whole "
+        "network trains.",
+    )
+    parser.add_argument(
+        "--skipvit_init_F",
+        type=str,
+        default="",
+        help="Checkpoint (a {step}_net_F.pth) loaded into netF (strictly) once it is created at the first batch, "
+        "e.g. the netF of the run --skipvit_frozen_encoder comes from. Empty: netF starts from its random init.",
+    )
+    return parser
+

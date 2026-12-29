@@ -126,11 +126,11 @@ class BaseModel(ABC):
         #      .pth; netF stays randomly initialized.
         # Inference always loads weights from save_dir.
         #
-        # Precedence matters for the typical "seed a fresh run, then resume it"
-        # workflow: pass --continue_train alongside --pretrained_G_only_ckpt and
-        # the first launch finds no latest_train_state.pth, so continue_train
-        # auto-disables (see trainers/train.py) and the G-only ckpt seeds netG;
-        # later launches resume via continue_train and ignore the G-only ckpt.
+        # Precedence matters for the "seed a fresh run, then resume it" workflow:
+        # the first launch passes --pretrained_G_only_ckpt with --continue_train
+        # False, so the G-only ckpt seeds netG; later launches pass
+        # --continue_train True (which requires latest_train_state.pth, see
+        # trainers/train.py) and ignore the G-only ckpt.
         if not self.isTrain or opt.continue_train:
             self.load_networks(opt.epoch, from_pretrained=False)
         elif opt.pretrained_name is not None and opt.pretrained_name != "None":
@@ -207,8 +207,11 @@ class BaseModel(ABC):
         self.old_lr = lr
 
     def update_learning_rate(self, metric=None):
-        """Update learning rates for all the networks; called at the end of every epoch"""
+        """Update learning rates for all the networks; called at the end of every epoch
+        (per-step policies are stepped after every optimizer step instead)."""
         for scheduler in self.schedulers:
+            if self.opt.lr_policy in networks.PER_STEP_POLICIES:
+                continue
             if self.opt.lr_policy == "plateau":
                 scheduler.step(metric)
             else:
@@ -423,8 +426,8 @@ class BaseModel(ABC):
         """
         state = {
             "optimizers": [opt.state_dict() for opt in self.optimizers],
-            "schedulers": [s.state_dict() for s in getattr(self, "schedulers", [])],
-            "scaler": self.scaler.state_dict() if hasattr(self, "scaler") else None,
+            "schedulers": [s.state_dict() for s in self.schedulers],
+            "scaler": self.scaler.state_dict(),
         }
         state.update(extras)
         save_path = os.path.join(self.save_dir, "latest_train_state.pth")
@@ -433,21 +436,19 @@ class BaseModel(ABC):
     def load_training_state(self):
         """Load latest_train_state.pth from save_dir and restore optimizer,
         scheduler, and scaler state. Returns the dict of extras (total_iters,
-        epoch, best_evaluation_loss, last_eval_loss) or None if the file is
-        missing (older runs warm-start from weights only).
+        epoch, best_evaluation_loss, last_eval_loss).
         """
         load_path = os.path.join(self.save_dir, "latest_train_state.pth")
-        if not os.path.exists(load_path):
-            return None
         print(f"Loading training state from {load_path}")
         state = torch.load(load_path, map_location=str(self.device))
 
-        for opt_, sd in zip(self.optimizers, state.get("optimizers", [])):
+        assert len(state["optimizers"]) == len(self.optimizers), (len(state["optimizers"]), len(self.optimizers))
+        assert len(state["schedulers"]) == len(self.schedulers), (len(state["schedulers"]), len(self.schedulers))
+        for opt_, sd in zip(self.optimizers, state["optimizers"]):
             opt_.load_state_dict(sd)
-        for sch, sd in zip(getattr(self, "schedulers", []), state.get("schedulers", [])):
+        for sch, sd in zip(self.schedulers, state["schedulers"]):
             sch.load_state_dict(sd)
-        if state.get("scaler") is not None and hasattr(self, "scaler"):
-            self.scaler.load_state_dict(state["scaler"])
+        self.scaler.load_state_dict(state["scaler"])
 
         extras = {
             k: v for k, v in state.items()
