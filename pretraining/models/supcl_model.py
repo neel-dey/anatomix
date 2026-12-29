@@ -140,9 +140,10 @@ class SupPatchNCELoss(nn.Module):
         similarity = self._compute_similarity(
             contrast_feature, contrast_feature
         )
-        # Under autocast the similarities are in half precision; the sums of
-        # exponentials below need float32.
-        logits = similarity.float() / self.temperature
+        # Under autocast the similarities are in half precision; the logits
+        # need at least float32.
+        dtype = torch.promote_types(similarity.dtype, torch.float32)
+        logits = similarity.to(dtype) / self.temperature
 
         exponent = 0.5 if self.weighting_mode == "sqrt" else 1.0
         # The denominator includes the positives and excludes self, see
