@@ -88,7 +88,9 @@ def load_from_hf(
         model = PrimusV2(**config["vit_kwargs"])
     elif "dinov3_kwargs" in config:
         from anatomix.model.dinov3_2d import DinoV3DPT
-        model = DinoV3DPT(**config["dinov3_kwargs"])
+        # The first released weights of this variant have no image stem.
+        image_stem = any("stem_full" in key for key in state_dict)
+        model = DinoV3DPT(image_stem=image_stem, **config["dinov3_kwargs"])
     else:
         model = Unet(**config["unet_kwargs"])
     return _load_handling_compile(model, state_dict)
