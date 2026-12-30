@@ -50,7 +50,7 @@ model = load_from_hf("anatomix-dev")        # 94M-parameter experimental UNet. M
 For 2D images, use one of the experimental 2D models, which are distilled from `anatomix-dev-vit`. They take `(B, 1, H, W)` inputs scaled to `[0, 1]`:
 ```python
 # model = load_from_hf("anatomix-dev-2d")       # 31M-parameter 2D UNet. H and W must be multiples of 32.
-model = load_from_hf("anatomix-dev-2d-dinov3")  # 307M-parameter LoRA-adapted DINOv3 ViTL plus DPT decoder. H and W must be multiples of 16; resize small images to at least 256^2 for best performance.
+model = load_from_hf("anatomix-dev-2d-dinov3")  # 307M-parameter LoRA-adapted DINOv3 ViTL plus DPT decoder. H and W must be multiples of 16; resize small images to at least 512^2 for best performance.
 ```
 (**NOTE:** When visualizing features or when using these dev models for out-of-the-box applications like registration, make sure to voxelwise normalize the features across channels to have unit norm or zero mean with unit standard deviation, either will work.)
 
